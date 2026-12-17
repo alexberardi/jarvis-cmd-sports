@@ -567,13 +567,15 @@ class ESPNSportsService:
         """Resolve team names using the team resolver"""
         return self.team_resolver.resolve_team(user_input)
     
-    def get_scores(self, sport: League, date: Optional[str] = None) -> List[Game]:
+    def get_scores(self, sport: League, date: Optional[str] = None, strict: bool = False) -> List[Game]:
         """
         Get scores for a specific sport and date
         
         Args:
             sport: League enum (NFL, NBA, MLB, NHL, COLLEGE_FOOTBALL, COLLEGE_BASKETBALL)
             date: Date string in YYYYMMDD format (default: today)
+            strict: Raise on a failed request instead of returning [] (a board tile
+                must not show "no games" when ESPN is unreachable)
             
         Returns:
             List of Game objects
@@ -609,9 +611,9 @@ class ESPNSportsService:
             data = response.json()
             return self._parse_scoreboard_response(data, sport)
             
-        except httpx.HTTPError as e:
-            return []
-        except Exception as e:
+        except Exception:
+            if strict:
+                raise
             return []
     
     def get_team_scores(self, team_input: str, date: Optional[str] = None) -> List[Game]:
