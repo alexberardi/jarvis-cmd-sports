@@ -29,23 +29,55 @@ except ImportError:
         NEXT_WEEK = "next_week"
 
 try:
-    from sports_shared.espn_sports_service import ESPNSportsService, Game
+    from sports_shared.espn_sports_service import ESPNSportsService, Game, League
 except ImportError:
     ESPNSportsService = None
     Game = None
+    League = None
 
 try:
     from sports_shared.favorites import (
+        LEAGUE_LABELS,
+        _team_in_side,
         league_label,
         league_values,
         parse_favorites,
         resolve_in_league,
     )
 except ImportError:
+    LEAGUE_LABELS = {}
+    _team_in_side = None
     league_label = None
     league_values = None
     parse_favorites = None
     resolve_in_league = None
+
+# Board tiles came with SDK 0.25.0; on an older node the command works and offers no tile.
+try:
+    from jarvis_command_sdk import BoardTile, ListTile, TileNotice, TileRow, ValueTile
+except ImportError:  # pragma: no cover - older SDK
+    BoardTile = ListTile = TileNotice = TileRow = ValueTile = None
+
+_LEAGUE_ICONS = {
+    "nfl": "football", "college-football": "football",
+    "nba": "basketball", "college-basketball": "basketball",
+    "mlb": "baseball", "nhl": "hockey-puck",
+}
+# How far the team tile looks for its last result and its next game: a week covers the NFL.
+_TILE_LOOKBACK_DAYS = 7
+_TILE_LOOKAHEAD_DAYS = 6
+
+
+def _clock(dt: datetime) -> str:
+    """"7:30 PM" in the node's time; the node's converter hands back UTC when it lacks pytz."""
+    return (dt.astimezone() if dt.tzinfo else dt).strftime("%I:%M %p").lstrip("0")
+
+
+def _sides(g) -> tuple[str, str]:
+    """(away, home) names for a tile: college nicknames repeat ("Tigers"), so those get the school."""
+    if g.league.value.startswith("college"):
+        return g.away_display or g.away_team, g.home_display or g.home_team
+    return g.away_team, g.home_team
 
 try:
     from utils.timezone_util import format_datetime_local, convert_utc_to_local
@@ -213,6 +245,153 @@ class SportsCommand(IJarvisCommand):
             and fav.team_name.casefold() == wanted
             for fav in existing
         )
+
+    # ── Board tiles (jarvis-server docs/PACKAGE-TILES.md) ─────────────────
+
+    @property
+    def board_tiles(self) -> list:
+        if BoardTile is None:
+            return []
+        # The store's samples (SDK 0.26.0); an older SDK's BoardTile has no preview.
+        has_preview = "preview" in getattr(BoardTile, "__dataclass_fields__", {})
+        team_preview = {"preview": ValueTile(
+            value="W 27–20", label="New York Giants", icon="football",
+            detail="vs Bills · Next: Sun 1:00 PM at Jets",
+        )} if has_preview else {}
+        scores_preview = {"preview": ListTile(rows=[
+            TileRow("Celtics 64 at Knicks 58", "Live"),
+            TileRow("Lakers 118 at Nuggets 112", "Final"),
+            TileRow("Heat at Bucks", "8:00 PM"),
+            TileRow("Warriors at Suns", "10:00 PM"),
+        ])} if has_preview else {}
+        return [
+            BoardTile(
+                id="team",
+                title="Team",
+                shape="value",
+                description="One team's last result and its next game",
+                params=[
+                    JarvisParameter(
+                        "team", "string", required=True,
+                        description="The team, e.g. 'Lakers' or 'New York Giants' (name the city when two teams share a name)",
+                    ),
+                ],
+                refresh_seconds=600,
+                **team_preview,
+            ),
+            BoardTile(
+                id="scores",
+                title="Today's games",
+                shape="list",
+                description="Today's games in one league, with the score or the start time",
+                params=[
+                    JarvisParameter(
+                        "league", "string", required=True,
+                        description="The league",
+                        enum_values=list(LEAGUE_LABELS.values()),
+                    ),
+                ],
+                refresh_seconds=120,
+                **scores_preview,
+            ),
+        ]
+
+    def tile_data(self, tile_id: str, params: dict[str, Any], request_info: RequestInformation):
+        if ESPNSportsService is None:
+            raise ValueError("ESPN sports service not available")
+        if tile_id == "team":
+            return self._team_tile(params["team"])
+        if tile_id == "scores":
+            return self._scores_tile(params["league"])
+        raise ValueError(f"Unknown tile {tile_id!r}")
+
+    def _team_tile(self, name: str):
+        espn = ESPNSportsService()
+        teams = espn.resolve_team(name.strip())
+        if not teams:
+            raise ValueError(f"No team called {name!r}")
+        full_names = sorted({t.full_name for t in teams})
+        if len(full_names) > 1:
+            raise ValueError(f"{name!r} could be {' or '.join(full_names[:3])}: name the team in full")
+        # A college name covers its football and basketball teams; the tile shows either.
+        team = teams[0]
+        today = date_type.today()
+        days: dict[date_type, list] = {}
+
+        def games_on(day: date_type) -> list:
+            """(game, is the team at home) for the team's games on one day."""
+            if day not in days:
+                days[day] = []
+                for t in teams:
+                    for g in espn.get_scores(t.league, day.strftime("%Y%m%d"), strict=True):
+                        if _team_in_side(t, g.home_team, g.home_display):
+                            days[day].append((g, True))
+                        elif _team_in_side(t, g.away_team, g.away_display):
+                            days[day].append((g, False))
+            return days[day]
+
+        live = [(g, home) for g, home in games_on(today) if g.state == "in"]
+        last = None
+        if not live:
+            for back in range(_TILE_LOOKBACK_DAYS + 1):
+                finals = [(g, home) for g, home in games_on(today - timedelta(days=back)) if g.completed]
+                if finals:
+                    last = finals[-1]  # ESPN lists a day's games by start time
+                    break
+        nxt = None
+        for ahead in range(_TILE_LOOKAHEAD_DAYS + 1):
+            day = today + timedelta(days=ahead)
+            pre = [(g, home) for g, home in games_on(day) if g.state == "pre"]
+            if pre:
+                nxt = (pre[0], day)
+                break
+
+        def versus(g, home: bool) -> str:
+            away, home_name = _sides(g)
+            return f"vs {away}" if home else f"at {home_name}"
+
+        next_line = None
+        if nxt:
+            (g, home), day = nxt
+            when = "Today" if day == today else day.strftime("%a")
+            if g.start_time:
+                when += " " + _clock(g.start_time)
+            next_line = f"Next: {when} {versus(g, home)}"
+        if live or last:
+            g, home = (live or [last])[0]
+            icon = _LEAGUE_ICONS.get(g.league.value)
+            us, them = (g.home_score, g.away_score) if home else (g.away_score, g.home_score)
+            score = f"{us if us is not None else 0}–{them if them is not None else 0}"
+            if live:
+                return ValueTile(value=score, label=team.full_name, icon=icon, detail=f"Live {versus(g, home)}")
+            result = "T" if us == them else ("W" if (us or 0) > (them or 0) else "L")
+            detail = " · ".join([versus(g, home)] + ([next_line] if next_line else []))
+            return ValueTile(value=f"{result} {score}", label=team.full_name, icon=icon, detail=detail)
+        if next_line:
+            return ValueTile(value="—", label=team.full_name, icon=_LEAGUE_ICONS.get(nxt[0][0].league.value), detail=next_line)
+        return TileNotice(f"No {team.full_name} games this past week or the next")
+
+    def _scores_tile(self, label: str):
+        league = next((League(v) for v, lbl in LEAGUE_LABELS.items() if lbl == label), None)
+        if league is None:
+            raise ValueError(f"Unknown league {label!r}")
+        games = ESPNSportsService().get_scores(league, date_type.today().strftime("%Y%m%d"), strict=True)
+        # Live games first, then those still to come, then finals; ESPN's order (start time) within each.
+        games.sort(key=lambda g: {"in": 0, "pre": 1}.get(g.state, 2))
+        rows = []
+        for g in games:
+            away, home = _sides(g)
+            if g.state == "in" or g.completed:
+                title = f"{away} {g.away_score or 0} at {home} {g.home_score or 0}"
+                status = "Live" if g.state == "in" else "Final"
+            else:
+                title = f"{away} at {home}"
+                if g.state == "pre":
+                    status = _clock(g.start_time) if g.start_time else "Today"
+                else:  # over without a result: STATUS_POSTPONED, STATUS_CANCELED
+                    status = g.status.replace("STATUS_", "").replace("_", " ").capitalize()
+            rows.append(TileRow(title, status))
+        return ListTile(rows=rows, empty=f"No {label} games today")
 
     def generate_prompt_examples(self) -> List[CommandExample]:
         return [
